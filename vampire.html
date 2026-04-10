@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Garlic Survivor</title>
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background: #050a05; font-family: 'Press Start 2P', cursive; touch-action: none; }
+        canvas { display: block; image-rendering: pixelated; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; color: white; }
+        .screen { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(0,0,0,0.8); pointer-events: auto; text-align: center; }
+        .hidden { display: none !important; }
+        #hud { position: absolute; top: 0; left: 0; width: 100%; padding: 20px; box-sizing: border-box; display: flex; justify-content: space-between; font-size: 10px; text-shadow: 2px 2px #000; }
+        #hp-container { width: 140px; height: 16px; border: 3px solid #fff; background: #500; margin-bottom: 5px; }
+        #hp-bar { width: 100%; height: 100%; background: #0f0; }
+        button { padding: 15px 30px; font-family: 'Press Start 2P', cursive; background: #4a5; border: 4px solid #fff; color: white; cursor: pointer; margin: 10px; font-size: 14px; }
+        #joystick-base { position: absolute; width: 80px; height: 80px; background: rgba(255,255,255,0.1); border: 2px solid rgba(255,255,255,0.3); border-radius: 50%; pointer-events: none; transform: translate(-50%, -50%); display: none; }
+        #joystick-knob { position: absolute; width: 35px; height: 35px; background: rgba(255,255,255,0.4); border-radius: 50%; transform: translate(-50%, -50%); }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <div id="hud" class="hidden">
+            <div>
+                <div id="hp-container"><div id="hp-bar"></div></div>
+                <div id="hp-text">HP: 10/10</div>
+            </div>
+            <div id="wave-text">WAVE 1</div>
+            <div id="kill-text">KILLS: 0</div>
+        </div>
+
+        <div id="menu-screen" class="screen">
+            <h1 style="color: #ff0; font-size: 24px;">GARLIC SURVIVOR</h1>
+            <p id="best-score-menu">BEST: 0</p>
+            <button id="btn-start">PLAY</button>
+        </div>
+
+        <div id="game-over-screen" class="screen hidden">
+            <h1 style="color: #f00;">YOU DIED</h1>
+            <p id="final-kills">Kills: 0</p>
+            <button id="btn-restart">RESTART</button>
+        </div>
+    </div>
+
+    <div id="joystick-base"><div id="joystick-knob"></div></div>
+
+    <script type="importmap">
+        { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        let scene, camera, renderer, clock;
+        let player, ground, garlicPulse;
+        let enemies = [];
+        let gameState = 'MENU';
+        
+        const stats = {
+            hp: 10, maxHp: 10, kills: 0, wave: 1, 
+            enemiesRemaining: 30, enemiesSpawned: 0,
+            spawnTimer: 0, lastHpRegen: 0, lastAttack: 0, waveScale: 1
+        };
+
+        const joystick = { active: false, delta: new THREE.Vector2(), maxRadius: 40, basePos: new THREE.Vector2() };
+
+        // Текстуры
+        function createPixelTexture(drawFn, size = 32) {
+            const canvas = document.createElement('canvas');
+            canvas.width = size; canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            ctx.imageSmoothingEnabled = false;
+            drawFn(ctx, size);
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.magFilter = THREE.NearestFilter;
+            tex.minFilter = THREE.NearestFilter;
+            return tex;
+        }
+
+        const tex = {
+            player: createPixelTexture((ctx, s) => {
+                ctx.fillStyle = '#d2b48c'; ctx.fillRect(8, 4, 16, 12);
+                ctx.fillStyle = '#3a5a40'; ctx.fillRect(4, 16, 24, 12);
+                ctx.fillStyle = '#000'; ctx.fillRect(10, 8, 4, 4); ctx.fillRect(18, 8, 4, 4);
+            }),
+            enemy: createPixelTexture((ctx, s) => {
+                ctx.fillStyle = '#600'; ctx.fillRect(4, 4, 24, 24);
+                ctx.fillStyle = '#f00'; ctx.fillRect(8, 10, 4, 4); ctx.fillRect(20, 10, 4, 4);
+            }),
+            ground: createPixelTexture((ctx, s) => {
+                ctx.fillStyle = '#1a2e1a'; ctx.fillRect(0, 0, s, s);
+                ctx.fillStyle = '#223c22'; 
+                for(let i=0; i<5; i++) ctx.fillRect(Math.random()*s, Math.random()*s, 4, 4);
+            }, 64),
+            garlic: createPixelTexture((ctx, s) => {
+                ctx.strokeStyle = 'rgba(255, 255, 0, 0.5)';
+                ctx.lineWidth = 4; ctx.beginPath();
+                ctx.arc(s/2, s/2, s/2-5, 0, Math.PI*2); ctx.stroke();
+            }, 128)
+        };
+
+        function init() {
+            scene = new THREE.Scene();
+            const aspect = window.innerWidth / window.innerHeight;
+            const d = 150; // Масштаб камеры (меньше = крупнее)
+            camera = new THREE.OrthographicCamera(-d * aspect, d * aspect, d, -d, 1, 1000);
+            camera.position.set(0, 500, 0);
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(1);
+            document.body.appendChild(renderer.domElement);
+
+            // Бесконечный пол
+            tex.ground.wrapS = tex.ground.wrapT = THREE.RepeatWrapping;
+            const groundGeo = new THREE.PlaneGeometry(2000, 2000);
+            const groundMat = new THREE.MeshBasicMaterial({ map: tex.ground });
+            ground = new THREE.Mesh(groundGeo, groundMat);
+            ground.rotation.x = -Math.PI / 2;
+            scene.add(ground);
+
+            // Игрок (всегда в центре)
+            player = new THREE.Mesh(
+                new THREE.PlaneGeometry(40, 40),
+                new THREE.MeshBasicMaterial({ map: tex.player, transparent: true })
+            );
+            player.rotation.x = -Math.PI / 2;
+            player.position.y = 5;
+            scene.add(player);
+
+            // Атака
+            garlicPulse = new THREE.Mesh(
+                new THREE.PlaneGeometry(160, 160),
+                new THREE.MeshBasicMaterial({ map: tex.garlic, transparent: true, opacity: 0 })
+            );
+            garlicPulse.rotation.x = -Math.PI / 2;
+            garlicPulse.position.y = 2;
+            scene.add(garlicPulse);
+
+            clock = new THREE.Clock();
+
+            // Кнопки
+            document.getElementById('btn-start').onclick = startGame;
+            document.getElementById('btn-restart').onclick = startGame;
+            
+            // Тач-события
+            window.addEventListener('touchstart', onTouchStart, { passive: false });
+            window.addEventListener('touchmove', onTouchMove, { passive: false });
+            window.addEventListener('touchend', onTouchEnd);
+            window.addEventListener('resize', onWindowResize);
+
+            updateHUD();
+            animate();
+        }
+
+        function startGame() {
+            stats.hp = 10; stats.kills = 0; stats.wave = 1; stats.waveScale = 1;
+            stats.enemiesRemaining = 30; stats.enemiesSpawned = 0;
+            enemies.forEach(e => scene.remove(e.mesh));
+            enemies = [];
+            gameState = 'PLAYING';
+            document.querySelectorAll('.screen').forEach(s => s.classList.add('hidden'));
+            document.getElementById('hud').classList.remove('hidden');
+        }
+
+        function spawnEnemy() {
+            const angle = Math.random() * Math.PI * 2;
+            const dist = 250; 
+            const mesh = new THREE.Mesh(
+                new THREE.PlaneGeometry(30, 30),
+                new THREE.MeshBasicMaterial({ map: tex.enemy, transparent: true })
+            );
+            mesh.rotation.x = -Math.PI / 2;
+            // Спавним относительно игрока (который в 0,0)
+            mesh.position.set(Math.cos(angle) * dist, 4, Math.sin(angle) * dist);
+            scene.add(mesh);
+            enemies.push({ mesh, hp: 10 * stats.waveScale, damage: 7 * stats.waveScale, speed: 1.2 });
+            stats.enemiesSpawned++;
+        }
+
+        function onTouchStart(e) {
+            if (gameState !== 'PLAYING') return;
+            const t = e.touches[0];
+            joystick.active = true;
+            joystick.basePos.set(t.clientX, t.clientY);
+            const el = document.getElementById('joystick-base');
+            el.style.display = 'block';
+            el.style.left = t.clientX + 'px';
+            el.style.top = t.clientY + 'px';
+            document.getElementById('joystick-knob').style.left = '40px';
+            document.getElementById('joystick-knob').style.top = '40px';
+        }
+
+        function onTouchMove(e) {
+            if (!joystick.active) return;
+            const t = e.touches[0];
+            const dist = joystick.basePos.distanceTo(new THREE.Vector2(t.clientX, t.clientY));
+            const angle = Math.atan2(t.clientY - joystick.basePos.y, t.clientX - joystick.basePos.x);
+            const moveDist = Math.min(dist, joystick.maxRadius);
+            
+            joystick.delta.set(Math.cos(angle) * (moveDist/joystick.maxRadius), Math.sin(angle) * (moveDist/joystick.maxRadius));
+            
+            const knob = document.getElementById('joystick-knob');
+            knob.style.left = (40 + Math.cos(angle) * moveDist) + 'px';
+            knob.style.top = (40 + Math.sin(angle) * moveDist) + 'px';
+        }
+
+        function onTouchEnd() {
+            joystick.active = false;
+            joystick.delta.set(0,0);
+            document.getElementById('joystick-base').style.display = 'none';
+        }
+
+        function onWindowResize() {
+            const aspect = window.innerWidth / window.innerHeight;
+            const d = 150;
+            camera.left = -d * aspect; camera.right = d * aspect;
+            camera.top = d; camera.bottom = -d;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function updateHUD() {
+            document.getElementById('hp-bar').style.width = (Math.max(0, stats.hp)/stats.maxHp*100)+'%';
+            document.getElementById('hp-text').innerText = `HP: ${Math.ceil(stats.hp)}/10`;
+            document.getElementById('wave-text').innerText = `WAVE ${stats.wave}`;
+            document.getElementById('kill-text').innerText = `KILLS: ${stats.kills}`;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            if (gameState === 'PLAYING') {
+                // Двигаем "мир" вокруг игрока
+                const speed = 2.5;
+                const moveX = joystick.delta.x * speed;
+                const moveZ = joystick.delta.y * speed;
+
+                // Сдвиг текстуры пола создает иллюзию бесконечности
+                tex.ground.offset.x += moveX * 0.005;
+                tex.ground.offset.y -= moveZ * 0.005;
+
+                // Регенерация
+                if (time - stats.lastHpRegen > 5) {
+                    stats.hp = Math.min(10, stats.hp + 1);
+                    stats.lastHpRegen = time;
+                    updateHUD();
+                }
+
+                // Атака
+                if (time - stats.lastAttack > 3) {
+                    garlicPulse.scale.set(0.1, 0.1, 0.1);
+                    garlicPulse.material.opacity = 1;
+                    enemies.forEach(en => {
+                        if (en.mesh.position.length() < 80) {
+                            en.hp -= 5;
+                            en.mesh.material.color.set(0xffffff);
+                            setTimeout(() => en.mesh && en.mesh.material.color.set(0xff0000), 100);
+                        }
+                    });
+                    stats.lastAttack = time;
+                }
+                if (garlicPulse.material.opacity > 0) {
+                    garlicPulse.scale.addScalar(dt * 10);
+                    garlicPulse.material.opacity -= dt * 2;
+                }
+
+                // Спавн
+                stats.spawnTimer += dt;
+                if (stats.enemiesSpawned < 30 && stats.spawnTimer > 0.5) {
+                    spawnEnemy();
+                    stats.spawnTimer = 0;
+                }
+
+                // Враги
+                for (let i = enemies.length - 1; i >= 0; i--) {
+                    const en = enemies[i];
+                    
+                    // Движение врага к центру (к игроку) минус движение самого игрока
+                    const toPlayer = en.mesh.position.clone().negate().normalize();
+                    en.mesh.position.add(toPlayer.multiplyScalar(en.speed));
+                    
+                    // Враги должны смещаться, когда игрок "двигается"
+                    en.mesh.position.x -= moveX;
+                    en.mesh.position.z -= moveZ;
+
+                    // Урон
+                    if (en.mesh.position.length() < 20) {
+                        stats.hp -= en.damage * dt;
+                        updateHUD();
+                        if (stats.hp <= 0) {
+                            gameState = 'GAMEOVER';
+                            document.getElementById('game-over-screen').classList.remove('hidden');
+                            document.getElementById('final-kills').innerText = `KILLS: ${stats.kills}`;
+                            const best = localStorage.getItem('vs_best_score') || 0;
+                            if(stats.kills > best) localStorage.setItem('vs_best_score', stats.kills);
+                        }
+                    }
+
+                    if (en.hp <= 0) {
+                        scene.remove(en.mesh);
+                        enemies.splice(i, 1);
+                        stats.kills++;
+                        stats.enemiesRemaining--;
+                        updateHUD();
+                        if (stats.enemiesRemaining <= 0) {
+                            stats.wave++; stats.waveScale *= 2;
+                            stats.enemiesSpawned = 0; stats.enemiesRemaining = 30;
+                        }
+                    }
+                }
+            }
+            renderer.render(scene, camera);
+        }
+
+        init();
+        const best = localStorage.getItem('vs_best_score') || 0;
+        document.getElementById('best-score-menu').innerText = `BEST: ${best}`;
+    </script>
+</body>
+</html>
